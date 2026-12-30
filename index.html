@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>現在地｜市区町村</title>
+<style>
+body{margin:0;background:transparent;overflow:hidden}
+output{position:fixed;top:2vh;right:2vw;padding:.24em .54em;border-radius:.25em;background:rgba(0,0,0,.45);color:#ffa500;font:800 clamp(14px,5vw,84px)/1.35 "Hiragino Kaku Gothic ProN","Yu Gothic",sans-serif;text-shadow:0 1px 3px #000;white-space:nowrap}
+</style>
+<output>現在地を取得中…</output>
+<script>
+'use strict';
+// Municipality tiles: https://github.com/open-geocoding/open-reverse-geocoder-ja
+// Read vector tile fields locally. Only tile indices are requested.
+function read(b){
+ let i=0;
+ function num(){
+ let n=0,m=1;
+ while(i<b.length && m<2**64){const v=b[i++];n+=(v&127)*m;if(v<128)return n;m*=128}
+ throw Error('data')
+ }
+ function fields(){
+ let f={};
+ while(i<b.length){
+ const t=num(),k=t>>3,w=t&7;let v;
+ if(w===0)v=num();
+ else if(w===2){let len=num();v=b.subarray(i,i+len);i+=len}
+ else if(w===1||w===5){i+=w===1?8:4;continue}
+ else throw Error('type');
+ (f[k]??=[]).push(v);
+ }
+ return f
+ }
+ function list(){let a=[];while(i<b.length)a.push(num());return a}
+ return {fields,list}
+}
+const decode=b=>new TextDecoder().decode(b);
+function parse(buf){
+ for(const raw of read(buf).fields()[3]||[]){
+ const l=read(raw).fields();if(decode(l[1][0])!=='japanese-admins')continue;
+ const keys=l[3].map(decode),vals=l[4].map(v=>decode(read(v).fields()[1]?.[0]));
+ const items=[];
+ for(const entry of l[2]){
+ const f=read(entry).fields();if(f[3][0]!==3)continue;
+ const tags=read(f[2][0]).list(),p={};
+ for(let i=0;i<tags.length;i+=2)p[keys[tags[i]]]=vals[tags[i+1]];
+ if(!p.city||!p.prefecture)continue;
+ const g=read(f[4][0]).list(),rings=[];
+ let x=0,y=0,r;
+ const signed=v=>(v>>>1)^-(v&1);
+ for(let j=0;j<g.length;){
+ const cmd=g[j++],op=cmd&7;if(op===7)continue;
+ if(op!==1&&op!==2)throw Error('geometry');
+ for(let n=cmd>>>3;n;n--){
+ if(op===1){r=[];rings.push(r)}
+ x+=signed(g[j++]);y+=signed(g[j++]);r.push([x,y])
+ }}
+ items.push({name:p.prefecture+p.city,rings})
+ }
+ return {extent:l[5]?.[0]||4096,items}
+ }
+ throw Error('layer')
+}
+function locate(tile,u,v){
+ const x=u*tile.extent,y=v*tile.extent;
+ for(const {name,rings} of tile.items){
+ let hit=false;
+ for(const ring of rings){
+ for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+ const [a,b]=ring[i],[c,d]=ring[j];
+ if((b>y)!==(d>y)&&x<(c-a)*(y-b)/(d-b)+a)hit=!hit
+ }}
+ if(hit)return name
+ }
+ return '地域判定外'
+}
+const out=document.querySelector('output'),show=s=>out.textContent=s;
+let cacheKey='',tile,seq=0,last=0,timer,busy=0;
+async function update({coords}){
+ if(Date.now()-last<3000||busy)return;busy=1;
+ last=Date.now();const id=++seq;
+ clearTimeout(timer);timer=setTimeout(()=>{seq++;last=0;show("GPS再取得中…");navigator.geolocation.getCurrentPosition(update,fail,{timeout:15000,enableHighAccuracy:true})},45000);
+ const u=(coords.longitude+180)*1024/360,v=512*(1-Math.asinh(Math.tan(coords.latitude*Math.PI/180))/Math.PI);
+ const x=Math.floor(u),y=Math.floor(v),key=x+'/'+y;
+ try{
+ if(cacheKey!==key){
+ const ctl=new AbortController(),stop=setTimeout(()=>ctl.abort(),12000);
+ try{
+ const res=await fetch('https://open-geocoding.github.io/open-reverse-geocoder-ja/tiles/10/'+key+'.pbf',{signal:ctl.signal,credentials:'omit'});
+ if(!res.ok)throw Error('network');
+ const buf=new Uint8Array(await res.arrayBuffer());
+ if(id!==seq)return;
+ tile=parse(buf);cacheKey=key;
+ }finally{clearTimeout(stop)}
+ }
+ show(locate(tile,u-x,v-y))
+ }catch(e){if(id===seq){last=0;show('地名データ取得失敗')}}finally{busy=0}
+}
+function fail(e){seq++;last=0;clearTimeout(timer);show(e.code===1?'位置情報の許可が必要です':'GPS取得待ち')}
+if(location.search==='?demo')show('静岡県富士市（見本）');
+else if(!navigator.geolocation)show('GPS非対応');
+else navigator.geolocation.watchPosition(update,fail,{enableHighAccuracy:true,maximumAge:5000,timeout:20000});
+</script></html>
